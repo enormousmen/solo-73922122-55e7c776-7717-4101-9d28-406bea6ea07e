@@ -56,6 +56,8 @@
       <span class="step-no">第 {{ s.step_no }} 步</span>
       <span class="site-badge">站点 <b>{{ s.site_raw }}</b></span>
       {% if not s.input_valid %}<span class="tag tag-error">非整数输入</span>{% endif %}
+      {% if s.groups_concurrent %}<span class="tag tag-par" data-testid="concurrent-tag">两组并行</span>
+      {% else %}<span class="tag tag-seq" data-testid="concurrent-tag">两组先后</span>{% endif %}
       {% if s.status == 'error' %}
         <span class="tag tag-error">执行失败</span>
       {% else %}

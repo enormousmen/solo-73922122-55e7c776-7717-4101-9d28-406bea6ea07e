@@ -148,6 +148,9 @@
         '<span class="step-no">第 ' + s.step_no + " 步</span>" +
         '<span class="site-badge">站点 <b>' + esc(s.site_raw) + "</b></span>" +
         (s.input_valid ? "" : '<span class="tag tag-error">非整数输入</span>') +
+        (s.groups_concurrent
+          ? '<span class="tag tag-par" data-testid="concurrent-tag">两组并行</span>'
+          : '<span class="tag tag-seq" data-testid="concurrent-tag">两组先后</span>') +
         (s.status === "error"
           ? '<span class="tag tag-error">执行失败</span>'
           : '<span class="tag tag-ok">两组均执行成功</span>') +
@@ -260,7 +263,22 @@
           }
         }).catch(function () {});
     }
+    /* 全局 EXPLAIN 调度器状态：运行中 / 排队 / 上限 */
+    var schedStatus = document.getElementById("sched-status");
+    function refreshScheduler() {
+      if (!schedStatus) return;
+      fetch("/api/scheduler")
+        .then(function (r) { return r.json(); })
+        .then(function (j) {
+          if (!j.ok || !j.scheduler) return;
+          var s = j.scheduler;
+          schedStatus.textContent = "上限 " + s.max_concurrent + " 条 · 运行中 " +
+            s.running + " 条 · 排队 " + s.queued + " 条";
+        }).catch(function () {});
+    }
     refreshDrift();
+    refreshScheduler();
     setInterval(refreshDrift, 5000);
+    setInterval(refreshScheduler, 1500);
   }
 })();

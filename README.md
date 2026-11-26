@@ -11,8 +11,11 @@ Flask + PostgreSQL 16，Docker Compose 一键启动。
 - 两组通过 `pg_export_snapshot()` + `SET TRANSACTION SNAPSHOT` 读取**同一个已提交快照**；
   期间网页补录并提交的包裹对本轮重放不可见，但实时计数会增长并显示快照漂移量。
 - 按输入顺序逐步执行，每个站点 / 每组语句在服务端只执行一次；携带 `step_no` 的重试直接返回历史结果。
+- 每步的两组交给**全局 FIFO 调度器**：默认组先入队、强制自定义组随后；
+  **所有轮次合计最多 3 条 `EXPLAIN ANALYZE` 同时运行**——名额足够时一步的两组同时查，
+  只有一个空位时默认组先跑、自定义组等下一个空位；两组都结束该步才记入历史。
 - 每步展示：**实际计划类型（自定义 / 通用）、扫描方式、返回行数、共享块访问量（命中 + 读取）**，
-  并标出默认组共享块访问量严格更高的步骤。
+  并标出默认组共享块访问量严格更高的步骤；步骤头还会标注“两组并行 / 两组先后”。
 - 任一步失败都会展示 PostgreSQL 给出的原因（含 SQLSTATE），该轮 `conclusion=null`、
   `conclusion_state=withheld`，**整轮不出具比较结论**；保存点保证失败后快照事务仍可继续。
 - “开始新一轮 / 清空历史并重启本轮”都会得到空历史与新的共享快照。
@@ -66,6 +69,7 @@ docker compose down -v       # 连同预置数据卷一起删除（下次重新�
 | --- | --- |
 | `GET /health`, `/healthz` | 存活 + 数据库检查 |
 | `GET /api/presets` | 演示序列、探索站点、站点名录、重放 SQL 与计划缓存说明 |
+| `GET /api/scheduler` | 全局 EXPLAIN 调度器状态（上限 / 运行中 / 排队 / 高水位） |
 | `POST /api/rounds` | 创建轮次；body `{"sites":[1,1,1,1,1,10,...]}`（也接受逗号字符串 / `site_numbers` 等别名），长度 1–12 |
 | `POST /api/replay` | 同上的语义别名 |
 | `GET /api/rounds/<id>` | 轮次 DTO（含全部步骤与结论） |
@@ -87,23 +91,29 @@ docker compose down -v       # 连同预置数据卷一起删除（下次重新�
   "step_no": 6,
   "site_raw": "10",
   "status": "ok",
+  "groups_concurrent": true,
   "default": {
     "plan_kind": "generic",
     "scan_type": "Seq Scan",
     "actual_rows": 12,
-    "shared_hit": 2544, "shared_read": 0, "shared_blocks": 2544
+    "shared_hit": 2544, "shared_read": 0, "shared_blocks": 2544,
+    "queue_wait_ms": 0.4
   },
   "custom": {
     "plan_kind": "custom",
     "scan_type": "Index Scan",
     "index_name": "packages_site_pending_idx",
     "actual_rows": 12,
-    "shared_hit": 4, "shared_read": 0, "shared_blocks": 4
+    "shared_hit": 4, "shared_read": 0, "shared_blocks": 4,
+    "queue_wait_ms": 0.4
   },
   "default_more_blocks": true,
   "block_difference": 2540
 }
 ```
+
+`groups_concurrent` 由两组各自的入队 / 开跑 / 结束时间戳判定：时间区间重叠即
+“两组并行”，否则为“两组先后”（只有一个空位或冷站毫秒级步骤时可能出现后者）。
 
 `plan_kind` 不是 PostgreSQL 直接打印的字段：通用计划的条件保留 `$1`，
 自定义计划会把绑定值内联为常量，服务端据此稳定判别（已在 PG 16.2 实测验证）。
@@ -149,14 +159,16 @@ PostgreSQL 对同一条预备语句的**前 5 次执行一定生成参数相关�
 │   ├── config.py               # 环境变量与演示序列常量
 │   ├── db.py                   # 短连接：名录 / 补录 / 实时计数
 │   ├── explain.py              # EXPLAIN JSON 解析、计划类型判别
+│   ├── scheduler.py            # 全局 FIFO 调度器：合计最多 3 条 EXPLAIN 并行
 │   ├── rounds.py               # Round/RoundManager：长连接、快照、幂等执行
 │   ├── routes.py               # JSON API + 服务端表单路由
 │   ├── templates/              # base/index/round/_macros（无 JS 可完整使用）
 │   └── static/{styles.css,app.js}
-└── tests/selftest.py           # 53 项端到端断言
+└── tests/selftest.py           # 73 项端到端断言
 ```
 
-关键环境变量（compose 已配置）：`PGHOST PGPORT PGUSER PGPASSWORD PGDATABASE PORT`。
+关键环境变量（compose 已配置）：`PGHOST PGPORT PGUSER PGPASSWORD PGDATABASE PORT`，
+以及 `EXPLAIN_MAX_CONCURRENT`（全局 EXPLAIN 并行上限，默认 3）。
 
 > 轮次状态（含两条 PG 长连接）保存在 Web 进程内存中，因此 compose / 入口固定
 > **1 个 gunicorn worker + 多线程**；同一轮用锁串行化，不同轮可并行。
@@ -173,15 +185,23 @@ PostgreSQL 对同一条预备语句的**前 5 次执行一定生成参数相关�
   `(site_no, id) WHERE status='pending'` 部分索引、状态时间索引、`site_directory` 名录。
 - 演示站点序列与多个可手填探索站点；手填上限 12、保留重复；前后端双重校验。
 - 两轮预备语句、两条长连接、`plan_cache_mode` 分组、`pg_export_snapshot` 共享快照。
+- **全局 FIFO 调度器（`app/scheduler.py`）**：所有轮次合计最多 3 条
+  `EXPLAIN ANALYZE` 同时运行（`EXPLAIN_MAX_CONCURRENT` 可调）；任务按入队顺序补位，
+  结束（含失败）立即释放名额并唤醒后续任务。
+- **每步两组经调度器执行**：默认组先入队、强制自定义组随后——名额足够时两组同时查，
+  只有一个空位时默认组先跑；两组都结束才把该步记入历史；`run-all` 仍是
+  “上一步记入历史后下一步才入队”，跨轮次的并行由调度器收口。
 - 逐步执行 / 自动播放 / 一次跑完 / 重置 / 新建轮次；服务端顺序号 + 锁 + `step_no`
-  幂等重放，保证每步只执行一次。
+  幂等重放，保证每步只执行一次（重送同号步骤仍只返回原结果）。
 - 逐步展示计划缓存类型、扫描方式与索引名、实际行数、命中 / 读取 / 合计共享块、耗时；
-  默认组更高的步骤有类名、`data-testid="more-badge"` 与中文徽标。
-- 失败步骤展示 PG 原因 / SQLSTATE，可继续后续步骤，整轮结论按要求扣留
-  （API `conclusion=null, conclusion_state=withheld`，页面有 `conclusion-withheld`）。
+  默认组更高的步骤有类名、`data-testid="more-badge"` 与中文徽标；步骤头标注
+  “两组并行 / 两组先后”，轮次页实时显示全局调度器状态（上限 / 运行中 / 排队）。
+- 失败步骤展示 PG 原因 / SQLSTATE，双方结果都如实记录，可继续后续步骤，
+  整轮结论按要求扣留（API `conclusion=null, conclusion_state=withheld`，
+  页面有 `conclusion-withheld`）；失败组占用的名额照常释放。
 - 补录包裹、实时总数、快照漂移提示；快照隔离经实测有效。
 - 无 JS 的服务端渲染 / PRG 表单兜底；原生 JS 无刷新增强；响应式样式。
-- JSON API、健康检查、API 索引页与若干 `/replay` 别名。
+- JSON API、健康检查、调度器状态端点、API 索引页与若干 `/replay` 别名。
 
 ### 自测结果（2026-11-26）
 
@@ -194,15 +214,28 @@ PostgreSQL 对同一条预备语句的**前 5 次执行一定生成参数相关�
    `pg_export_snapshot` + `SET TRANSACTION SNAPSHOT` 下并发提交的插入对两组不可见；
    非法输入 / 运行时错误可经 SAVEPOINT 恢复且不计入预热次数。
 2. `python tests/selftest.py`（Flask test_client + 真实 PG）：
-   **53 项断言全部通过，0 失败**，覆盖健康检查 / 预置 / 输入校验 / 完整 12 步计划切换与
-   7 个标记步 / 行数与缓冲阈值 / 结论 / 幂等重放 / 乱序 409 / reset 空历史 /
-   快照漂移与补录隔离 / 失败原因与扣留结论 / 全部服务端 HTML 标记（含“计划类型 /
-   扫描方式 / 返回行数 / 共享块访问量”文案）/ 表单 PRG / 静态资源。
-3. 用与容器相同的 gunicorn（1 worker + gthread）起真实 HTTP 服务复测通过；
+   **73 项断言全部通过，0 失败（连跑 3 遍稳定）**，覆盖健康检查 / 预置 / 输入校验 /
+   完整 12 步计划切换与 7 个标记步 / 行数与缓冲阈值 / 结论 / 幂等重放 / 乱序 409 /
+   reset 空历史 / 快照漂移与补录隔离 / 失败原因与扣留结论 / 全部服务端 HTML 标记 /
+   表单 PRG / 静态资源，以及本次新增的并发行为：
+   - 调度器单元：只有一个空位时先入队者先跑（FIFO）、两个空位时两任务时间重叠并行、
+     任务抛错后名额照常释放、后续任务继续执行；
+   - 单轮无竞争时热站步骤 `groups_concurrent=True`（名额足够两组同时查）；
+   - 3 轮 × 4 步交错 run-all：调度器高水位恰好 = 3（未超限）、24 个任务全部完成、
+     每轮步骤按序记录且行数正确；
+   - 单轮 run-all 期间采样证明任一时刻在途任务 ≤ 一步的 2 组（上一步记入历史后
+     下一步才入队）；
+   - 失败步两组结果都如实记录、名额释放（运行中 / 排队归零）、其它轮次照常执行；
+   - `GET /api/scheduler` 返回上限 3 且计数闭合。
+3. 用与容器相同的 gunicorn（1 worker + gthread）起真实 HTTP 服务复测：
+   **模拟两个轮次页同时使用**——A 页逐步点“下一步”（12 步演示序列）、B 页
+   “一次跑完”（6 步含 0 行站），1.3s 内两轮全部完成；调度器峰值运行中 3 条、
+   排队 1 条；A 轮 12 步全部两组并行、标记步 6–12、结论正常出具；重送 A 第 6 步
+   返回 `replayed=True` 的原结果；两个轮次页 HTML 均正确渲染步骤卡与调度器状态框。
    两个相同 `step_no=1` 的并发 POST 结果为 `[executed once, replayed]`、历史只有 1 步，
    验证了竞态下的恰好一次。
 4. `node --check static/app.js` 通过；`sh -n docker-entrypoint.sh` 通过；
-   `docker-compose.yml` 通过 YAML 解析；最终代码再次跑全套自测仍为 53/53。
+   `docker-compose.yml` 通过 YAML 解析；最终代码再次跑全套自测仍为 73/73。
 
 复跑自测：
 
@@ -218,7 +251,13 @@ PGHOST=... PGUSER=... PGDATABASE=... python tests/selftest.py
   建议在有 Docker 的环境按“快速开始”做一次最终镜像构建确认。
 - 沙箱内 PG 的并行 worker 派生会挂起（环境限制，官方 postgres 容器无此问题）；
   重放连接显式设置 `max_parallel_workers_per_gather=0`，这也让扫描节点与缓冲统计更稳定。
+  本地自测库另做了 `ALTER DATABASE ... SET max_parallel_workers_per_gather=0`，
+  仅为绕开沙箱限制，不属于交付代码。
+- 沙箱禁止向其它会话的进程发信号，实测用 gunicorn / postgres 进程无法在会话间
+  停止，只能随沙箱回收；不影响交付物。
 - 未做真实浏览器（Playwright/Chromium）点击测试；已用 test_client 校验全部服务端 HTML、
   用 `node --check` 校验 JS 语法，前端为无外部依赖的原生 JS。
 - 轮次保存在单进程内存中，不支持多 worker / 多副本水平扩展（本工具为单机值班演示台，
   compose 已固定 1 worker）；轮次有 60 个上限的简单淘汰，未做持久化与鉴权。
+- 冷站步骤的 EXPLAIN 为亚毫秒级，单轮无竞争时两组时间区间偶尔不重叠，
+  此时步骤头显示“两组先后”——属真实调度结果，并非错误。

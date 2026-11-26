@@ -30,6 +30,8 @@ services:
       PGDATABASE: sortlab
       PORT: "5000"
       WAIT_FOR_DB: "1"
+      # 所有轮次合计最多同时运行的 EXPLAIN ANALYZE 条数（默认即 3）
+      EXPLAIN_MAX_CONCURRENT: "3"
     ports:
       # 同时映射 Flask 惯例端口 5000 与常见平台端口 8000，容器内统一监听 5000
       - "5000:5000"

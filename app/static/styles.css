@@ -104,6 +104,8 @@ textarea:focus, input:focus { outline: 2px solid rgba(36, 86, 214, .25); border-
 .tag-empty { background: #eceff5; color: #5b6577; }
 .tag-ok { background: #e2f6ec; color: var(--success); }
 .tag-error { background: #fde3e0; color: var(--danger); }
+.tag-par { background: #dfeaff; color: #1d4fb8; }
+.tag-seq { background: #eceff5; color: #5b6577; }
 
 .explain-card p { margin: 0; color: #3c465c; font-size: 13.8px; }
 

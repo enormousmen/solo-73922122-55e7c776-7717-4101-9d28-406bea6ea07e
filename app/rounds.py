@@ -13,8 +13,12 @@
   网页通过其它短连接补录并提交的包裹对本轮不可见。
 * 每个站点输入对应一个 step，服务端用 ``next_index`` 保证每个输入只执行一次；
   客户端携带 step_no 重试时直接返回已记录结果，不会重复执行。
+* 每步的两组交给全局调度器（见 scheduler.py）执行：默认组先入队、
+  强制自定义组随后；所有轮次合计最多 3 条 EXPLAIN ANALYZE 同时运行，
+  名额足够时两组并行，只有一个空位时默认组先跑。两组都结束后该步才记入历史。
 * 每组执行包在独立 SAVEPOINT 中，任何一步失败都记录数据库给出的原因，
   回滚到保存点后快照事务仍然有效，后续步骤可以继续；但整轮不再给比较结论。
+  失败组占用的名额照常释放，不影响其它轮次继续执行。
 """
 from __future__ import annotations
 
@@ -33,6 +37,7 @@ from .config import (
     REPLAY_SQL,
 )
 from .explain import parse_explain
+from .scheduler import scheduler
 
 DEFAULT_STATEMENT = "replay_default"
 CUSTOM_STATEMENT = "replay_custom"
@@ -260,12 +265,72 @@ class Round:
             except Exception:  # noqa: BLE001
                 pass
 
+    def _execute_group(
+        self,
+        conn: Any,
+        statement: str,
+        tag: str,
+        step_no: int,
+        raw_site: str,
+        queued_at: float,
+    ) -> dict[str, Any]:
+        """调度器线程里跑的一组：包一层时间戳，记录排队 / 并行情况。"""
+        started_at = time.time()
+        result = self._run_group(conn, statement, tag, step_no, raw_site)
+        finished_at = time.time()
+        result["queued_at"] = queued_at
+        result["started_at"] = started_at
+        result["finished_at"] = finished_at
+        result["queue_wait_ms"] = round((started_at - queued_at) * 1000, 3)
+        return result
+
+    @staticmethod
+    def _await_result(fut: Any, label: str, queued_at: float) -> dict[str, Any]:
+        """取调度结果；兜底把意外异常也变成“展示原因”的错误结果。"""
+        try:
+            return fut.result()
+        except Exception as exc:  # noqa: BLE001 - 理论上 _run_group 已兜底
+            reason = _invalid_reason(exc)
+            reason["error"] = f"{label}调度执行异常：{reason['error']}"
+            now = time.time()
+            reason["queued_at"] = queued_at
+            reason["started_at"] = now
+            reason["finished_at"] = now
+            reason["queue_wait_ms"] = round((now - queued_at) * 1000, 3)
+            return reason
+
     def _run_step(self, step_no: int, raw_site: str) -> dict[str, Any]:
-        default_result = self._run_group(
-            self._conn_default, DEFAULT_STATEMENT, "d", step_no, raw_site
+        """执行一步：默认组先入队，强制自定义组随后。
+
+        两组仍各用本轮的长连接与共享快照；全局调度器按入队顺序分配
+        EXPLAIN 名额——名额足够时两组同时查，只有一个空位时默认组先跑。
+        无论成败都等两组结束，才把该步记入历史。
+        """
+        queued_at = time.time()
+        fut_default = scheduler.submit(
+            self._execute_group,
+            self._conn_default,
+            DEFAULT_STATEMENT,
+            "d",
+            step_no,
+            raw_site,
+            queued_at,
         )
-        custom_result = self._run_group(
-            self._conn_custom, CUSTOM_STATEMENT, "c", step_no, raw_site
+        fut_custom = scheduler.submit(
+            self._execute_group,
+            self._conn_custom,
+            CUSTOM_STATEMENT,
+            "c",
+            step_no,
+            raw_site,
+            queued_at,
+        )
+        default_result = self._await_result(fut_default, "默认组", queued_at)
+        custom_result = self._await_result(fut_custom, "强制自定义组", queued_at)
+
+        groups_concurrent = bool(
+            default_result["started_at"] < custom_result["finished_at"]
+            and custom_result["started_at"] < default_result["finished_at"]
         )
 
         site_value: int | None
@@ -302,6 +367,7 @@ class Round:
             "error": error,
             "default": default_result,
             "custom": custom_result,
+            "groups_concurrent": groups_concurrent,
             "default_more_blocks": default_more,
             "block_difference": delta,
         }

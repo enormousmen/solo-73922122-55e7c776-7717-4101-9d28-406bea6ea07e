@@ -17,6 +17,9 @@ MAX_SITES = 12
 #: PostgreSQL 预备语句 auto 模式下，前 N 次一定使用自定义计划，第 N+1 次起才可能固化通用计划
 CUSTOM_PLAN_WARMUP = 5
 
+#: 所有轮次合计最多同时运行的 EXPLAIN (ANALYZE) 条数（需求明确为 3）
+MAX_CONCURRENT_EXPLAIN = _int("EXPLAIN_MAX_CONCURRENT", 3)
+
 #: 一键填入的演示序列：5 次热站“预热” + 7 次冷站（允许重复）
 PRESET_SEQUENCE = [1, 1, 1, 1, 1, 10, 10, 10, 10, 10, 10, 10]
 

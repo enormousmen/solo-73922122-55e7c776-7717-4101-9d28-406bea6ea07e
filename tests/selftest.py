@@ -11,11 +11,14 @@ from __future__ import annotations
 
 import os
 import sys
+import threading
+import time
 import traceback
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from app import create_app  # noqa: E402
+from app.scheduler import ExplainScheduler, scheduler  # noqa: E402
 
 PASS = 0
 FAIL = 0
@@ -157,13 +160,174 @@ def main() -> int:
           and rd5["conclusion_state"] == "withheld")
     check("给出不出结论的中文说明", "整轮不给比较结论" in rd5["conclusion_message"])
 
+    section("调度器单元：FIFO / 单空位 / 并行 / 出错释放名额")
+    t0 = time.time()
+    events = []
+
+    def make_task(name, delay):
+        def run():
+            events.append(("start", name, time.time() - t0))
+            time.sleep(delay)
+            events.append(("end", name, time.time() - t0))
+            return name
+        return run
+
+    s1 = ExplainScheduler(1)
+    fa = s1.submit(make_task("A", 0.20))
+    fb = s1.submit(make_task("B", 0.05))
+    fa.result(timeout=10)
+    fb.result(timeout=10)
+    starts = {n: t for (ev, n, t) in events if ev == "start"}
+    ends = {n: t for (ev, n, t) in events if ev == "end"}
+    check("只有一个空位：先入队的 A 跑完 B 才开始（FIFO）",
+          starts["B"] >= ends["A"] - 1e-6 and s1.stats()["high_water"] == 1,
+          str(events))
+
+    s2 = ExplainScheduler(2)
+    t1 = time.time()
+    events2 = []
+
+    def make_task2(name, delay):
+        def run():
+            events2.append(("start", name, time.time() - t1))
+            time.sleep(delay)
+            events2.append(("end", name, time.time() - t1))
+            return name
+        return run
+
+    f2a = s2.submit(make_task2("A", 0.25))
+    f2b = s2.submit(make_task2("B", 0.25))
+    f2a.result(timeout=10)
+    f2b.result(timeout=10)
+    starts2 = {n: t for (ev, n, t) in events2 if ev == "start"}
+    ends2 = {n: t for (ev, n, t) in events2 if ev == "end"}
+    check("名额足够：两个任务时间重叠（并行）且高水位=2",
+          starts2["A"] < ends2["B"] and starts2["B"] < ends2["A"]
+          and s2.stats()["high_water"] == 2, str(events2))
+
+    s3 = ExplainScheduler(1)
+
+    def boom():
+        raise RuntimeError("boom")
+
+    ferr = s3.submit(boom)
+    raised = False
+    try:
+        ferr.result(timeout=10)
+    except RuntimeError:
+        raised = True
+    fok = s3.submit(make_task("ok-task", 0.01))
+    check("任务抛错后名额照常释放，后续任务继续执行",
+          raised and fok.result(timeout=10) == "ok-task")
+
+    section("单轮名额足够时两组同时查")
+    ridp = c.post("/api/rounds", json={"sites": [1, 1]}).get_json()["round"]["id"]
+    sp1 = c.post(f"/api/rounds/{ridp}/steps", json={"step_no": 1}).get_json()["step"]
+    sp2 = c.post(f"/api/rounds/{ridp}/steps", json={"step_no": 2}).get_json()["step"]
+    check("热站步骤两组并行执行（groups_concurrent=True）",
+          sp1["groups_concurrent"] and sp2["groups_concurrent"],
+          f'{sp1["groups_concurrent"]}, {sp2["groups_concurrent"]}')
+    check("步骤携带排队 / 运行时间戳与排队耗时",
+          sp1["default"]["queue_wait_ms"] is not None
+          and sp1["custom"]["started_at"] >= sp1["custom"]["queued_at"]
+          and sp1["custom"]["finished_at"] >= sp1["custom"]["started_at"])
+    check("步骤仍按顺序记入历史（重送同号返回原结果）",
+          c.post(f"/api/rounds/{ridp}/steps", json={"step_no": 1}).get_json()["replayed"])
+
+    section("多轮交错：全局最多 3 条 EXPLAIN 同时运行")
+    scheduler.reset_stats()
+    barrier = threading.Barrier(3)
+    rids = [
+        c.post("/api/rounds", json={"sites": [1, 1, 1, 1]}).get_json()["round"]["id"]
+        for _ in range(3)
+    ]
+    errors = []
+
+    def worker(rid):
+        try:
+            cc = app.test_client()
+            barrier.wait(timeout=10)
+            r = cc.post(f"/api/rounds/{rid}/run-all")
+            if r.status_code != 200:
+                errors.append(f"{rid}: HTTP {r.status_code}")
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"{rid}: {exc}")
+
+    threads = [threading.Thread(target=worker, args=(rid,)) for rid in rids]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=120)
+    stats = scheduler.stats()
+    check("3 轮交错无异常", not errors, str(errors))
+    check("并发高水位恰好达到全局上限 3（未超限）",
+          stats["high_water"] == 3, str(stats))
+    check("3 轮 × 4 步 × 2 组 = 24 个任务全部入队并完成",
+          stats["submitted"] == 24 and stats["finished"] == 24
+          and stats["running"] == 0 and stats["queued"] == 0, str(stats))
+    interleave_ok = True
+    for rid_x in rids:
+        rd = c.get(f"/api/rounds/{rid_x}").get_json()["round"]
+        if not (rd["executed_count"] == 4 and not rd["has_failure"]
+                and [s["step_no"] for s in rd["steps"]] == [1, 2, 3, 4]
+                and all(s["default"]["actual_rows"] == 200000 for s in rd["steps"])):
+            interleave_ok = False
+    check("每轮 4 步按序记录且结果正确（热站 200000 行）", interleave_ok)
+
+    section("run-all：上一步记入历史后下一步才入队")
+    scheduler.reset_stats()
+    ridq = c.post("/api/rounds", json={"sites": [1, 1, 1, 1]}).get_json()["round"]["id"]
+    observed_max = [0]
+    stop_flag = threading.Event()
+
+    def sampler():
+        while not stop_flag.is_set():
+            s = scheduler.stats()
+            observed_max[0] = max(observed_max[0], s["running"] + s["queued"])
+            time.sleep(0.002)
+
+    st = threading.Thread(target=sampler)
+    st.start()
+    c.post(f"/api/rounds/{ridq}/run-all")
+    stop_flag.set()
+    st.join(timeout=10)
+    stats = scheduler.stats()
+    check("单轮 run-all 任一时刻在途任务不超过一步的 2 组",
+          1 <= observed_max[0] <= 2, f"observed_max={observed_max[0]}")
+    check("4 步共入队 8 个任务且全部完成",
+          stats["submitted"] == 8 and stats["finished"] == 8, str(stats))
+
+    section("失败步骤：双方结果都记录、名额释放、后续照常")
+    rid6 = c.post("/api/rounds", json={"sites": ["1", "oops", "10"]}).get_json()["round"]["id"]
+    c.post(f"/api/rounds/{rid6}/steps", json={"step_no": 1})
+    bad2 = c.post(f"/api/rounds/{rid6}/steps", json={"step_no": 2}).get_json()["step"]
+    check("失败步两组结果都如实记录（含 PG 原因）",
+          bad2["default"]["status"] == "error" and bad2["custom"]["status"] == "error"
+          and "invalid input syntax" in bad2["default"]["error"]
+          and "invalid input syntax" in bad2["custom"]["error"],
+          str(bad2)[:200])
+    c.post(f"/api/rounds/{rid6}/steps", json={"step_no": 3})
+    stats = scheduler.stats()
+    check("失败任务的名额已释放（运行中 / 排队均为 0）",
+          stats["running"] == 0 and stats["queued"] == 0, str(stats))
+    rid7 = c.post("/api/rounds", json={"sites": [10]}).get_json()["round"]["id"]
+    ok7 = c.post(f"/api/rounds/{rid7}/steps", json={"step_no": 1}).get_json()
+    check("失败后其它轮次照常执行", ok7["ok"] and ok7["step"]["status"] == "ok")
+
+    section("调度器状态端点")
+    j = c.get("/api/scheduler").get_json()
+    check("GET /api/scheduler 返回上限 3 且计数闭合",
+          j["ok"] and j["scheduler"]["max_concurrent"] == 3
+          and j["scheduler"]["submitted"] == j["scheduler"]["finished"], str(j))
+
     section("服务端渲染 / 表单 / 静态资源")
     check("GET / 200 且含预置按钮",
           c.get("/").status_code == 200 and "preset-fill" in c.get("/").get_data(as_text=True))
     page = c.get(f"/rounds/{rid}").get_data(as_text=True)
     for token in ["data-testid=\"step-row\"", "more-badge", "conclusion",
                   "共享块", "通用计划", "顺序扫描", "replay_default",
-                  "计划类型", "扫描方式", "返回行数", "共享块访问量"]:
+                  "计划类型", "扫描方式", "返回行数", "共享块访问量",
+                  "两组并行", "concurrent-tag", "sched-status", "全局 EXPLAIN 并发"]:
         check(f"轮次页包含 {token}", token in page)
     bad_page = c.get(f"/rounds/{rid5}").get_data(as_text=True)
     check("失败轮次页展示原因与 withheld 区块",

@@ -23,6 +23,7 @@ from .config import (
     REPLAY_SQL,
 )
 from .rounds import RoundConflict, RoundError, manager, normalize_sites
+from .scheduler import scheduler
 
 api = Blueprint("api", __name__, url_prefix="/api")
 pages = Blueprint("pages", __name__)
@@ -108,6 +109,15 @@ def get_presets():
             ),
         }
     )
+
+
+# --------------------------------------------------------------------------- #
+# 全局 EXPLAIN 调度器状态
+# --------------------------------------------------------------------------- #
+@api.get("/scheduler")
+def api_scheduler():
+    """所有轮次合计的 EXPLAIN ANALYZE 并发状态（上限 / 运行中 / 排队）。"""
+    return jsonify({"ok": True, "scheduler": scheduler.stats()})
 
 
 # --------------------------------------------------------------------------- #
@@ -370,6 +380,7 @@ def create_app() -> Flask:
                 "endpoints": [
                     "GET  /health",
                     "GET  /api/presets",
+                    "GET  /api/scheduler",
                     "POST /api/rounds",
                     "GET  /api/rounds/<id>",
                     "POST /api/rounds/<id>/steps",
